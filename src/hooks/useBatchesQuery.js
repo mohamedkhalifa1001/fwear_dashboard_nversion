@@ -26,10 +26,12 @@ export const useBatchesStats = () => {
   return useQuery({
     queryKey: ["shipment_batches_stats"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("shipment_batches_stats").select("*");
+      const { data, error } = await supabase
+        .from("shipment_batches_stats")
+        .select("*");
       if (error) throw error;
       return data || [];
-    }
+    },
   });
 };
 
@@ -40,10 +42,7 @@ export const useBatchOrders = (batchId) => {
       if (!batchId) return [];
       const { data, error } = await supabase
         .from("orders")
-        .select(`
-          id, invoice, customer_name, customer_phone, customer_address, 
-          total_price, status, delivery_status
-        `)
+        .select("*")
         .eq("batch_id", batchId)
         .order("created_at", { ascending: false });
 
@@ -63,7 +62,7 @@ export const usePreparingOrders = () => {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("orders")
-        .select("id, invoice, customer_name, customer_address, total_price")
+        .select("*")
         .eq("status", "preparing")
         .is("batch_id", null)
         .order("created_at", { ascending: true });

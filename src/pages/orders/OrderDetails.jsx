@@ -10,21 +10,33 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Package, User, CreditCard, Calendar, Hash, Truck, Printer, Tag } from "lucide-react";
+import { Input } from "@/components/ui/input";
+import {
+  Package,
+  User,
+  CreditCard,
+  Calendar,
+  Hash,
+  Truck,
+  Printer,
+  Tag,
+  FileText,
+  Wallet,
+  Save,
+} from "lucide-react";
 import ShippingForm from "./ShippingForm";
 import { Button } from "@/components/ui/button";
 import { supabase } from "@/lib/supabase";
-import { useQuery } from "@tanstack/react-query";
-import { useState, useMemo } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState, useMemo, useEffect } from "react";
 import { InvoicePrint } from "@/components/invoice/InvoicePrint";
 import { StickerPrint } from "@/components/invoice/StickerPrint";
 
 import { useOrderDetail, useProfiles } from "@/hooks/useOrdersQuery";
 import { useShippingRates } from "@/hooks/useShippingRatesQuery";
-import { getShippingRate } from "@/lib/shippingRates";
-import { useOffers } from "@/hooks/useOffersQuery";
-import { useProducts } from "@/hooks/useProductsQuery";
-import { calculateQuantityDiscount } from "@/lib/offers";
+import { getSavedOrderTotals, getSettlementSummary } from "@/lib/orderTotals";
+import { setOrderAmountCollected, setCourierNote } from "./ordersActions";
+import { useAuth } from "@/hooks/useAuth";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Spinner } from "@/components/ui/spinner";
@@ -39,6 +51,8 @@ const statusVariantMap = {
 
 const statusConfig = {
   pending: "bg-amber-100 text-amber-700 border-amber-200 hover:bg-amber-100",
+  confirmed: "bg-indigo-100 text-indigo-700 border-indigo-200 hover:bg-indigo-100",
+  preparing: "bg-fuchsia-100 text-fuchsia-700 border-fuchsia-200 hover:bg-fuchsia-100",
   shipped: "bg-blue-100 text-blue-700 border-blue-200 hover:bg-blue-100",
   delivered:
     "bg-emerald-100 text-emerald-700 border-emerald-200 hover:bg-emerald-100",
@@ -51,6 +65,7 @@ const statusTranslate = {
   pending: "قيد الانتظار",
   confirmed: "تم التأكيد",
   preparing: "جاري التجهيز",
+  in_delivery: "قيد التوصيل",
   shipped: "تم الشحن",
   delivered: "تم التوصيل",
   returned: "مرتجع",
@@ -72,11 +87,15 @@ const formatNumeric = (val) =>
 export default function OrderDetails() {
   const { orderInvoice } = useParams();
   const { t, i18n } = useTranslation();
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
 
-  // Fetch requested order directly by invoice (does not rely on global orders array)
   const { data: findOrder, isLoading, isError } = useOrderDetail(orderInvoice);
   const { data: profiles = [] } = useProfiles();
   const { data: dbShippingRates = [] } = useShippingRates();
+
+  const isAdminOrManager =
+    !user?.role || user.role === "admin" || user.role === "manager";
 
   const profilesMap = useMemo(
     () => Object.fromEntries(profiles.map((p) => [p.id, p.full_name])),
@@ -86,63 +105,91 @@ export default function OrderDetails() {
   const findUserName = profilesMap[findOrder?.user_id] ?? "Unknown User";
   const findOrderItems = findOrder?.order_items || [];
 
-  const totalQuantity = useMemo(
-    () => findOrderItems.reduce((acc, item) => acc + (item.quantity || 0), 0),
-    [findOrderItems]
+  // Deterministic historical totals from saved order data (never live offers or live catalog prices)
+  const savedTotals = useMemo(
+    () => getSavedOrderTotals(findOrder, findOrderItems, dbShippingRates),
+    [findOrder, findOrderItems, dbShippingRates]
   );
 
-  const itemsSubtotal = useMemo(
-    () =>
-      findOrderItems.reduce(
-        (acc, item) => acc + (Number(item.unit_price || 0) * (item.quantity || 0)),
-        0
-      ),
-    [findOrderItems]
+  const {
+    totalPieces: totalQuantity,
+    itemsSubtotal,
+    discountAmount,
+    orderNetPrice,
+    shippingCost,
+    expectedTotal: calculatedGrandTotal,
+  } = savedTotals;
+
+  const settlement = useMemo(
+    () => getSettlementSummary(findOrder, calculatedGrandTotal),
+    [findOrder, calculatedGrandTotal]
   );
 
-  // Historical shipping cost (read from order.shipping_cost or looked up from address)
-  const shippingCost = useMemo(() => {
-    if (!findOrder) return 0;
-    if (findOrder.shipping_cost != null && Number(findOrder.shipping_cost) > 0) {
-      return Number(findOrder.shipping_cost);
+  // Local state for editing Courier Note & Amount Collected
+  const [courierNoteInput, setCourierNoteInput] = useState("");
+  const [isSavingNote, setIsSavingNote] = useState(false);
+  const [collectedInput, setCollectedInput] = useState("");
+  const [isSavingCollected, setIsSavingCollected] = useState(false);
+
+  useEffect(() => {
+    if (findOrder) {
+      setCourierNoteInput(findOrder.courier_note || "");
+      setCollectedInput(
+        findOrder.amount_collected != null
+          ? String(findOrder.amount_collected)
+          : ""
+      );
     }
-    if (findOrder.customer_address) {
-      return getShippingRate(findOrder.customer_address, dbShippingRates);
+  }, [findOrder]);
+
+  const isOrderFinalizedForNote =
+    ["delivered", "returned", "cancelled"].includes(findOrder?.status) ||
+    [
+      "delivered",
+      "returned",
+      "refused",
+      "refused_and_paid",
+      "refused_refused",
+    ].includes(findOrder?.delivery_status);
+
+  const handleSaveCourierNote = async () => {
+    if (!findOrder) return;
+    setIsSavingNote(true);
+    const { success, error } = await setCourierNote(
+      findOrder.id,
+      courierNoteInput
+    );
+    setIsSavingNote(false);
+
+    if (success) {
+      toast.success("تم حفظ ملاحظة المندوب بنجاح");
+      queryClient.invalidateQueries(["orders"]);
+    } else {
+      toast.error("تعذر حفظ ملاحظة المندوب: " + error);
     }
-    return 0;
-  }, [findOrder, dbShippingRates]);
+  };
 
-  const { data: dbOffersConfig } = useOffers();
-  const { data: products = [] } = useProducts();
-  const productsMap = useMemo(() => {
-    const map = new Map();
-    products.forEach((p) => map.set(p.id, p));
-    return map;
-  }, [products]);
-
-  const { discount: offerDiscount } = useMemo(() => {
-    return calculateQuantityDiscount(findOrderItems, dbOffersConfig, productsMap);
-  }, [findOrderItems, dbOffersConfig, productsMap]);
-
-  const discountAmount = useMemo(() => {
-    if (offerDiscount > 0) return offerDiscount;
-    if (!findOrder) return 0;
-    const orderTotal = Number(findOrder.total_price || 0);
-    return Math.max(0, (itemsSubtotal + shippingCost) - orderTotal);
-  }, [findOrder, itemsSubtotal, shippingCost, offerDiscount]);
-
-  const orderNetPrice = Math.max(0, itemsSubtotal - discountAmount);
-
-  const calculatedGrandTotal = useMemo(() => {
-    const recTotal = Number(findOrder?.total_price || 0);
-    if (Math.abs(recTotal - (orderNetPrice + shippingCost)) < 1) {
-      return recTotal;
+  const handleSaveAmountCollected = async () => {
+    if (!findOrder) return;
+    if (collectedInput !== "" && Number(collectedInput) < 0) {
+      toast.error("المبلغ المحصّل لا يمكن أن يكون سالباً");
+      return;
     }
-    if (Math.abs(recTotal - orderNetPrice) < 1 && shippingCost > 0) {
-      return orderNetPrice + shippingCost;
+    setIsSavingCollected(true);
+    const { success, error } = await setOrderAmountCollected(
+      findOrder.id,
+      collectedInput === "" ? null : Number(collectedInput)
+    );
+    setIsSavingCollected(false);
+
+    if (success) {
+      toast.success("تم حفظ المبلغ المحصّل بنجاح");
+      queryClient.invalidateQueries(["orders"]);
+      queryClient.invalidateQueries(["batch_orders"]);
+    } else {
+      toast.error("تعذر حفظ المبلغ المحصّل: " + error);
     }
-    return orderNetPrice + shippingCost;
-  }, [findOrder?.total_price, orderNetPrice, shippingCost]);
+  };
 
   const [printConfig, setPrintConfig] = useState(null);
 
@@ -194,6 +241,14 @@ export default function OrderDetails() {
 
   const statusVariant = statusVariantMap[findOrder.status] ?? "secondary";
 
+  // Live preview of difference while typing collected amount
+  const previewCollected =
+    collectedInput !== "" && !isNaN(Number(collectedInput))
+      ? Number(collectedInput)
+      : settlement.amountCollected;
+  const previewDiff =
+    previewCollected != null ? previewCollected - calculatedGrandTotal : null;
+
   return (
     <>
       <div
@@ -206,7 +261,8 @@ export default function OrderDetails() {
               {t("order.order_details") || "تفاصيل الطلب"}
             </h1>
             <p className="text-muted-foreground mt-1 text-sm">
-              {t("order.order_details_desc") || "عرض تفاصيل الطلب والأصناف والعميل"}
+              {t("order.order_details_desc") ||
+                "عرض تفاصيل الطلب والأصناف والعميل والتسوية المالية"}
             </p>
           </div>
 
@@ -241,7 +297,7 @@ export default function OrderDetails() {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-sm font-medium text-muted-foreground flex items-center gap-2">
@@ -250,7 +306,7 @@ export default function OrderDetails() {
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <p className="text-2xl font-bold text-foreground">
+              <p className="text-2xl font-bold text-foreground font-mono">
                 #{findOrder.invoice}
               </p>
             </CardContent>
@@ -274,98 +330,203 @@ export default function OrderDetails() {
             <CardHeader className="pb-2">
               <CardTitle className="text-sm font-medium text-muted-foreground flex items-center gap-2">
                 <CreditCard className="w-4 h-4 mr-1 rtl:mr-0 rtl:ml-1" />
-                {t("new_order.total") || "إجمالي المبلغ"}
+                الإجمالي المتوقع للطلب
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <p className="text-2xl font-bold text-primary">
-                {formatNumeric(findOrder.total_price)}
+              <p className="text-2xl font-bold text-primary font-mono">
+                {formatNumeric(calculatedGrandTotal)}
               </p>
+            </CardContent>
+          </Card>
+
+          <Card
+            className={
+              settlement.hasCollected
+                ? settlement.status === "exact"
+                  ? "bg-emerald-50/70 border-emerald-200"
+                  : settlement.status === "overpaid"
+                  ? "bg-blue-50/70 border-blue-200"
+                  : "bg-rose-50/70 border-rose-200"
+                : "bg-slate-50/70"
+            }
+          >
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm font-medium text-muted-foreground flex items-center gap-2">
+                <Wallet className="w-4 h-4" />
+                المبلغ المحصّل الفعلي
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <div className="flex items-baseline justify-between gap-2">
+                <p className="text-2xl font-bold font-mono">
+                  {settlement.hasCollected
+                    ? formatNumeric(settlement.amountCollected)
+                    : "لم يُسجل"}
+                </p>
+                {settlement.hasCollected && (
+                  <Badge
+                    variant="outline"
+                    className={`font-mono text-xs ${
+                      settlement.status === "exact"
+                        ? "bg-emerald-100 text-emerald-800 border-emerald-300"
+                        : settlement.status === "overpaid"
+                        ? "bg-blue-100 text-blue-800 border-blue-300"
+                        : "bg-rose-100 text-rose-800 border-rose-300"
+                    }`}
+                  >
+                    الفرق:{" "}
+                    {settlement.difference > 0
+                      ? `+${formatNumeric(settlement.difference)}`
+                      : formatNumeric(settlement.difference)}
+                  </Badge>
+                )}
+              </div>
             </CardContent>
           </Card>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <Card className="lg:col-span-2">
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-foreground font-bold">
-                <Package className="w-5 h-5 text-muted-foreground mr-1 rtl:mr-0 rtl:ml-1" />
-                {t("order.attached_products") || "المنتجات المطلوبة"}
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <Table>
-                <TableHeader>
-                  <TableRow className="bg-muted/40 hover:bg-muted/40">
-                    <TableHead className="text-right">
-                      {t("sidebar.products") || "المنتج"}
-                    </TableHead>
-                    <TableHead className="text-center">
-                      {t("order.quantity") || "الكمية"}
-                    </TableHead>
-                    <TableHead className="text-center">
-                      {t("product.price") || "سعر الوحدة"}
-                    </TableHead>
-                    <TableHead className="text-left">
-                      {t("product.subtotal") || "الإجمالي"}
-                    </TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {findOrderItems.map((item) => (
-                    <TableRow
-                      key={item.id}
-                      className="hover:bg-muted/30 transition-colors"
-                    >
-                      <TableCell>
-                        <div className="flex items-center gap-3">
-                          <div className="w-12 h-12 rounded-lg bg-muted overflow-hidden border border-border shrink-0">
-                            {item?.image_url ? (
-                              <img
-                                src={item?.image_url}
-                                alt={item?.name}
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center text-muted-foreground text-xs font-bold">
-                                IMG
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="min-w-0">
-                            <p className="font-semibold text-foreground">
-                              {item?.name}
-                            </p>
-                            <p className="text-xs text-muted-foreground">
-                              المقاس: {item.size || "-"} | اللون: {item.color || "-"}
-                            </p>
-                            {item.notes && (
-                              <p className="text-xs text-muted-foreground mt-0.5">
-                                ملاحظات: {item.notes}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-                      </TableCell>
-
-                      <TableCell className="text-center font-medium italic text-foreground">
-                        {item.quantity}
-                      </TableCell>
-
-                      <TableCell className="text-center text-muted-foreground font-mono">
-                        {formatNumeric(item.unit_price)}
-                      </TableCell>
-
-                      <TableCell className="text-right font-bold text-foreground font-mono">
-                        {formatNumeric((item.quantity || 1) * (item.unit_price || 0))}
-                      </TableCell>
+          <div className="lg:col-span-2 space-y-6">
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-foreground font-bold">
+                  <Package className="w-5 h-5 text-muted-foreground mr-1 rtl:mr-0 rtl:ml-1" />
+                  {t("order.attached_products") || "المنتجات المطلوبة"}
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-muted/40 hover:bg-muted/40">
+                      <TableHead className="text-right">
+                        {t("sidebar.products") || "المنتج"}
+                      </TableHead>
+                      <TableHead className="text-center">اللون</TableHead>
+                      <TableHead className="text-center">المقاس</TableHead>
+                      <TableHead className="text-center">
+                        {t("order.quantity") || "الكمية"}
+                      </TableHead>
+                      <TableHead className="text-center">
+                        {t("product.price") || "سعر الوحدة"}
+                      </TableHead>
+                      <TableHead className="text-left">
+                        {t("product.subtotal") || "الإجمالي"}
+                      </TableHead>
                     </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </CardContent>
-          </Card>
+                  </TableHeader>
+                  <TableBody>
+                    {findOrderItems.map((item) => (
+                      <TableRow
+                        key={item.id}
+                        className="hover:bg-muted/30 transition-colors"
+                      >
+                        <TableCell>
+                          <div className="flex items-center gap-3">
+                            <div className="w-12 h-12 rounded-lg bg-muted overflow-hidden border border-border shrink-0">
+                              {item?.image_url ? (
+                                <img
+                                  src={item?.image_url}
+                                  alt={item?.name}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <div className="w-full h-full flex items-center justify-center text-muted-foreground text-xs font-bold">
+                                  IMG
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="min-w-0">
+                              <p className="font-semibold text-foreground">
+                                {item?.name}
+                              </p>
+                              {item.notes && (
+                                <p className="text-xs text-muted-foreground mt-0.5">
+                                  ملاحظات الصنف: {item.notes}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </TableCell>
+
+                        <TableCell className="text-center font-semibold">
+                          {item.color || "-"}
+                        </TableCell>
+
+                        <TableCell className="text-center font-semibold">
+                          {item.size || "-"}
+                        </TableCell>
+
+                        <TableCell className="text-center font-bold font-mono text-foreground">
+                          {item.quantity}
+                        </TableCell>
+
+                        <TableCell className="text-center text-muted-foreground font-mono">
+                          {formatNumeric(item.unit_price)}
+                        </TableCell>
+
+                        <TableCell className="text-left font-bold text-foreground font-mono">
+                          {formatNumeric(
+                            (Number(item.quantity) || 1) *
+                              (Number(item.unit_price) || 0)
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+
+            {/* Dedicated Courier Note Card */}
+            <Card className="border-amber-200 bg-amber-50/30 dark:bg-amber-950/10">
+              <CardHeader className="pb-2">
+                <CardTitle className="text-base flex items-center justify-between gap-2 text-amber-900 dark:text-amber-200">
+                  <span className="flex items-center gap-2 font-bold">
+                    <FileText className="w-4 h-4 text-amber-600" />
+                    ملاحظة المندوب (Courier Note)
+                  </span>
+                  {isOrderFinalizedForNote && (
+                    <Badge variant="outline" className="text-xs">
+                      للقراءة فقط (الطلب مغلق)
+                    </Badge>
+                  )}
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <Input
+                    value={courierNoteInput}
+                    onChange={(e) => setCourierNoteInput(e.target.value)}
+                    disabled={isOrderFinalizedForNote || isSavingNote}
+                    placeholder="لا توجد ملاحظة للمندوب حالياً — أضف تعليمات التسليم للمندوب هنا..."
+                    className="bg-white flex-1"
+                  />
+                  {!isOrderFinalizedForNote && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={handleSaveCourierNote}
+                      disabled={
+                        isSavingNote ||
+                        (courierNoteInput.trim() || "") ===
+                          (findOrder.courier_note || "")
+                      }
+                      className="gap-1.5 shrink-0"
+                    >
+                      {isSavingNote ? (
+                        <Spinner className="w-4 h-4" />
+                      ) : (
+                        <Save className="w-4 h-4" />
+                      )}
+                      حفظ الملاحظة
+                    </Button>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          </div>
 
           <div className="space-y-6">
             <Card>
@@ -436,21 +597,29 @@ export default function OrderDetails() {
               <CardContent className="space-y-3 text-sm">
                 <div className="flex justify-between">
                   <span>عدد العناصر</span>
-                  <span className="font-medium px-2">{totalQuantity}</span>
+                  <span className="font-medium px-2 font-mono">
+                    {totalQuantity}
+                  </span>
                 </div>
                 <div className="flex justify-between">
-                  <span>سعر القطع المحسوب</span>
-                  <span className="px-2 font-mono">{formatNumeric(itemsSubtotal)}</span>
+                  <span>سعر القطع المحفوظ</span>
+                  <span className="px-2 font-mono">
+                    {formatNumeric(itemsSubtotal)}
+                  </span>
                 </div>
                 {discountAmount > 0 && (
                   <>
                     <div className="flex justify-between text-emerald-400 font-bold">
-                      <span>خصم العرض</span>
-                      <span className="px-2 font-mono">-{formatNumeric(discountAmount)}</span>
+                      <span>خصم العرض المسجل</span>
+                      <span className="px-2 font-mono">
+                        -{formatNumeric(discountAmount)}
+                      </span>
                     </div>
                     <div className="flex justify-between text-muted-foreground font-semibold">
                       <span>سعر الأوردر (صافي المنتجات)</span>
-                      <span className="px-2 font-bold font-mono text-foreground">{formatNumeric(orderNetPrice)}</span>
+                      <span className="px-2 font-bold font-mono text-background">
+                        {formatNumeric(orderNetPrice)}
+                      </span>
                     </div>
                   </>
                 )}
@@ -463,7 +632,7 @@ export default function OrderDetails() {
                 <Separator className="bg-muted-foreground/20 my-2" />
                 <div className="flex justify-between items-end pt-1">
                   <span className="text-base font-medium">
-                    {t("new_order.total") || "الإجمالي المطلوب من العميل"}
+                    {t("new_order.total") || "الإجمالي المتوقع من العميل"}
                   </span>
                   <span className="text-2xl font-bold text-chart-3 px-2 font-mono">
                     {formatNumeric(calculatedGrandTotal)}
@@ -472,12 +641,94 @@ export default function OrderDetails() {
               </CardContent>
             </Card>
 
+            {/* Manual Collection / Settlement Card */}
+            <Card className="border-primary/30 shadow-xs">
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm font-bold flex items-center gap-2">
+                  <Wallet className="w-4 h-4 text-primary" />
+                  تسوية التحصيل (المبلغ المحصّل الفعلي)
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3 text-sm">
+                <div className="flex justify-between text-xs text-muted-foreground">
+                  <span>الإجمالي المتوقع للطلب (ثابت):</span>
+                  <span className="font-bold font-mono text-foreground">
+                    {formatNumeric(calculatedGrandTotal)}
+                  </span>
+                </div>
+
+                {isAdminOrManager ? (
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={collectedInput}
+                      onChange={(e) => setCollectedInput(e.target.value)}
+                      placeholder="أدخل المبلغ المحصّل فعلياً..."
+                      className="h-9 font-mono font-bold"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={handleSaveAmountCollected}
+                      disabled={isSavingCollected}
+                      className="h-9 gap-1 shrink-0 font-bold"
+                    >
+                      {isSavingCollected ? (
+                        <Spinner className="w-4 h-4" />
+                      ) : (
+                        <Save className="w-4 h-4" />
+                      )}
+                      حفظ
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="flex justify-between py-1">
+                    <span>المبلغ المحصّل:</span>
+                    <span className="font-bold font-mono">
+                      {settlement.hasCollected
+                        ? formatNumeric(settlement.amountCollected)
+                        : "لم يُسجل"}
+                    </span>
+                  </div>
+                )}
+
+                {previewDiff !== null && (
+                  <div
+                    className={`flex justify-between items-center p-2.5 rounded-lg border text-xs font-bold ${
+                      Math.abs(previewDiff) < 0.01
+                        ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                        : previewDiff > 0
+                        ? "bg-blue-50 text-blue-800 border-blue-200"
+                        : "bg-rose-50 text-rose-800 border-rose-200"
+                    }`}
+                  >
+                    <span>
+                      الفرق (المحصّل - المتوقع):{" "}
+                      {Math.abs(previewDiff) < 0.01
+                        ? "تحصيل مطابق تماماً"
+                        : previewDiff > 0
+                        ? "زيادة في التحصيل"
+                        : "عجز / أقل من المتوقع"}
+                    </span>
+                    <span className="font-mono text-sm" dir="ltr">
+                      {previewDiff > 0
+                        ? `+${formatNumeric(previewDiff)}`
+                        : formatNumeric(previewDiff)}
+                    </span>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
             {/* Shipping Info */}
             <Card>
               <CardHeader className="pb-2">
                 <div className="flex items-center justify-between">
                   <CardTitle className="text-xs uppercase tracking-wider font-bold text-muted-foreground flex items-center gap-1">
-                    <Truck className="w-4 h-4" /> {t("new_order.shipping") || "الشحن"}
+                    <Truck className="w-4 h-4" />{" "}
+                    {t("new_order.shipping") || "الشحن"}
                   </CardTitle>
                   <ShippingForm
                     orderId={findOrder.id}
@@ -504,7 +755,9 @@ export default function OrderDetails() {
                     )}
                     {shippingData.phone && (
                       <div className="flex justify-between items-center py-1">
-                        <span className="text-muted-foreground">هاتف التواصل</span>
+                        <span className="text-muted-foreground">
+                          هاتف التواصل
+                        </span>
                         <span className="px-2 font-mono" dir="ltr">
                           {shippingData.phone}
                         </span>

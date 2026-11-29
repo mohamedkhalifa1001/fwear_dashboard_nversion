@@ -277,15 +277,15 @@ export default function SettingsPage() {
               {ratesForm.map((row) => {
                 let govsHint = "";
                 if (row.zone === "cairo") govsHint = "القاهرة، الجيزة، القليوبية";
-                else if (row.zone === "delta") govsHint = "الإسكندرية، الدقهلية، الشرقية، الغربية، المنوفية، البحيرة، كفر الشيخ، دمياط، القناة، بني سويف، أسيوط";
-                else if (row.zone === "upper_egypt") govsHint = "الفيوم، المنيا، سوهاج، قنا، الأقصر، أسوان، سيناء، مطروح";
+                else if (row.zone === "delta") govsHint = "الإسكندرية، الدقهلية، الشرقية، الغربية، المنوفية، البحيرة، كفر الشيخ، دمياط، القناة، بني سويف، الفيوم";
+                else if (row.zone === "upper_egypt") govsHint = "المنيا، أسيوط، سوهاج، قنا، الأقصر، أسوان، البحر الأحمر، الوادي الجديد، مطروح، سيناء";
 
                 return (
                   <TableRow key={row.zone}>
                     <TableCell className="font-bold text-base">
                       {ZONE_LABELS[row.zone] || row.zone_name_ar}
                     </TableCell>
-                    <TableCell className="text-xs text-muted-foreground max-w-xs">
+                    <TableCell className="text-xs text-muted-foreground max-w-xs whitespace-normal leading-relaxed">
                       {govsHint}
                     </TableCell>
                     <TableCell className="text-center w-40">

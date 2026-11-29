@@ -132,10 +132,44 @@
 }
 
 @media print {
-  html, body, #root {
+  @page {
+    size: A4 portrait;
+    margin: 8mm;
+  }
+
+  html,
+  body,
+  #root {
     height: auto !important;
+    min-height: 0 !important;
     overflow: visible !important;
     display: block !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  /* Hide dashboard sidebar, top navigation, and fixed overlays when printing */
+  [data-sidebar],
+  header,
+  nav {
+    display: none !important;
+  }
+
+  .print-page-item {
+    display: block !important;
+    width: 100% !important;
+    break-after: page;
+    page-break-after: always;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .print-page-item:last-child {
+    break-after: auto;
+    page-break-after: auto;
   }
 }
-

@@ -22,17 +22,17 @@ export const DEFAULT_REJECTION_FEES = {
 
 // Explicit Governorate to Zone Mapping
 // CAIRO: القاهرة, الجيزة, القليوبية
-// UPPER_EGYPT: بني سويف, الفيوم, أسيوط, المنيا, سوهاج, قنا, الأقصر, أسوان, البحر الأحمر, الوادي الجديد, مطروح, شمال سيناء, جنوب سيناء
-// DELTA: All other Delta and Canal governorates
+// UPPER_EGYPT: المنيا, أسيوط, سوهاج, قنا, الأقصر, أسوان, البحر الأحمر, الوادي الجديد, مطروح, شمال سيناء, جنوب سيناء
+// DELTA: الإسكندرية, الشرقية, الدقهلية, الغربية, المنوفية, البحيرة, كفر الشيخ, دمياط, الإسماعيلية, السويس, بورسعيد, بني سويف, الفيوم
 export const GOVERNORATE_ZONE_MAP = {
-  // Cairo & Giza
+  // Cairo & Giza (60 EGP)
   "القاهرة": SHIPPING_ZONES.CAIRO,
   "الجيزة": SHIPPING_ZONES.CAIRO,
   "القليوبية": SHIPPING_ZONES.CAIRO,
 
-  // Upper Egypt (الصعيد والحدود)
-  "الفيوم": SHIPPING_ZONES.UPPER_EGYPT,
+  // Upper Egypt / الصعيد والحدود (85 EGP) — يشمل أسيوط
   "المنيا": SHIPPING_ZONES.UPPER_EGYPT,
+  "أسيوط": SHIPPING_ZONES.UPPER_EGYPT,
   "سوهاج": SHIPPING_ZONES.UPPER_EGYPT,
   "قنا": SHIPPING_ZONES.UPPER_EGYPT,
   "الأقصر": SHIPPING_ZONES.UPPER_EGYPT,
@@ -43,7 +43,7 @@ export const GOVERNORATE_ZONE_MAP = {
   "شمال سيناء": SHIPPING_ZONES.UPPER_EGYPT,
   "جنوب سيناء": SHIPPING_ZONES.UPPER_EGYPT,
 
-  // Delta & Canal (الدلتا والقناة) — يشمل بني سويف وأسيوط
+  // Delta & Canal / الدلتا والقناة (65 EGP) — يشمل الفيوم وبني سويف
   "الإسكندرية": SHIPPING_ZONES.DELTA,
   "الشرقية": SHIPPING_ZONES.DELTA,
   "الدقهلية": SHIPPING_ZONES.DELTA,
@@ -56,8 +56,14 @@ export const GOVERNORATE_ZONE_MAP = {
   "السويس": SHIPPING_ZONES.DELTA,
   "بورسعيد": SHIPPING_ZONES.DELTA,
   "بني سويف": SHIPPING_ZONES.DELTA,
-  "أسيوط": SHIPPING_ZONES.DELTA,
+  "الفيوم": SHIPPING_ZONES.DELTA,
 };
+
+const normalizeArabic = (str = "") =>
+  String(str)
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .trim();
 
 /**
  * Returns the shipping zone key for a governorate name or address snippet
@@ -70,9 +76,14 @@ export function getShippingZone(governorateOrAddress = "") {
     return GOVERNORATE_ZONE_MAP[governorateOrAddress];
   }
 
-  // String inclusion match for raw address string
+  const normalizedInput = normalizeArabic(governorateOrAddress);
+
+  // String inclusion match for raw address string (exact or Arabic-normalized)
   for (const [gov, zone] of Object.entries(GOVERNORATE_ZONE_MAP)) {
-    if (governorateOrAddress.includes(gov)) {
+    if (
+      governorateOrAddress.includes(gov) ||
+      normalizedInput.includes(normalizeArabic(gov))
+    ) {
       return zone;
     }
   }

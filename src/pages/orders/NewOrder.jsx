@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
@@ -70,6 +70,7 @@ export default function NewOrder() {
   const [selectedCity, setSelectedCity] = useState("");
   const [customGovernorate, setCustomGovernorate] = useState("");
   const [customCity, setCustomCity] = useState("");
+  const [courierNote, setCourierNote] = useState("");
 
   const { data: products = [] } = useProducts();
   const { data: categories = [] } = useCategories();
@@ -95,6 +96,30 @@ export default function NewOrder() {
     products.forEach((p) => map.set(p.id, p));
     return map;
   }, [products]);
+
+  // Keep cart groups in sync with the live catalog: the cart is persisted in
+  // localStorage, so items added before a price/stock edit would otherwise keep
+  // showing the stale price in the order summary.
+  useEffect(() => {
+    if (!products.length) return;
+    setCartItems((prev) => {
+      let changed = false;
+      const next = prev.map((item) => {
+        const live = productsMap.get(item.id);
+        if (!live) return item;
+        const liveVariants = live.product_variants || item.variants;
+        if (
+          Number(live.price) === Number(item.price) &&
+          JSON.stringify(liveVariants) === JSON.stringify(item.variants)
+        ) {
+          return item;
+        }
+        changed = true;
+        return { ...item, price: live.price, variants: liveVariants };
+      });
+      return changed ? next : prev;
+    });
+  }, [products, productsMap, setCartItems]);
 
   // Dynamic quantity discount calculation (category-aware)
   const { discount: discountAmount, matchedTier, matchedTiers } = useMemo(() => {
@@ -186,8 +211,10 @@ export default function NewOrder() {
         ]
           .filter(Boolean)
           .join(", "),
+        courier_note: courierNote.trim() || null,
       },
-      shippingCost // Pass historical shipping cost
+      shippingCost, // Pass historical shipping cost
+      discountAmount // Pass historical discount amount
     );
     setIsSubmitting(false);
 
@@ -202,6 +229,7 @@ export default function NewOrder() {
       setSelectedCity("");
       setCustomGovernorate("");
       setCustomCity("");
+      setCourierNote("");
       queryClient.invalidateQueries(["products"]);
       queryClient.invalidateQueries(["orders"]);
       openCart && setOpenCart(false);
@@ -568,6 +596,14 @@ export default function NewOrder() {
                     className="h-10 text-sm font-semibold rounded-lg bg-slate-50"
                   />
                 )}
+                <div>
+                  <Input
+                    value={courierNote}
+                    onChange={(e) => setCourierNote(e.target.value)}
+                    placeholder="ملاحظة المندوب (اتصال قبل الوصول، تسليم مسائي...)"
+                    className="h-10 text-sm font-semibold rounded-lg bg-amber-50/60 border-amber-200 focus-visible:ring-amber-400"
+                  />
+                </div>
               </div>
             </div>
           </div>

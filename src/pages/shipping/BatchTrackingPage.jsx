@@ -6,8 +6,11 @@ import { useOrdersItems } from "@/hooks/useOrdersQuery";
 import { useShippingRates } from "@/hooks/useShippingRatesQuery";
 import { useOffers } from "@/hooks/useOffersQuery";
 import { useProducts } from "@/hooks/useProductsQuery";
+import { useAuth } from "@/hooks/useAuth";
 import { calculateQuantityDiscount } from "@/lib/offers";
-import { getShippingRate, getRejectionFee, getShippingZone } from "@/lib/shippingRates";
+import { getRejectionFee } from "@/lib/shippingRates";
+import { getSavedOrderTotals, getSettlementSummary } from "@/lib/orderTotals";
+import { setOrderAmountCollected } from "@/pages/orders/ordersActions";
 import { supabase } from "@/lib/supabase";
 import { useQueryClient } from "@tanstack/react-query";
 
@@ -28,9 +31,21 @@ import {
 } from "@/components/ui/dialog";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
+import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
-import { Printer, MapPin, Truck, ArrowLeft, ArrowRight, PackageCheck, PackageX, Plus } from "lucide-react";
+import {
+  Printer,
+  MapPin,
+  Truck,
+  ArrowLeft,
+  ArrowRight,
+  PackageCheck,
+  PackageX,
+  Plus,
+  Check,
+  FileText,
+} from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import {
@@ -71,6 +86,9 @@ export default function BatchTrackingPage() {
   const navigate = useNavigate();
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const role = user?.role;
+  const canEditSettlement = role === "admin" || role === "manager";
 
   const { data: batches = [] } = useBatches();
   const { data: batchOrders = [], isLoading } = useBatchOrders(batchId);
@@ -85,6 +103,8 @@ export default function BatchTrackingPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
   const [updatingOrders, setUpdatingOrders] = useState(new Set());
+  const [collectedDrafts, setCollectedDrafts] = useState({});
+  const [savingCollectedIds, setSavingCollectedIds] = useState(new Set());
 
   const { data: preparingOrders = [], isLoading: isLoadingPreparing } = usePreparingOrders();
 
@@ -95,25 +115,20 @@ export default function BatchTrackingPage() {
     return map;
   }, [products]);
 
-  // DB-driven Order Net Cash Flow calculation
+  // Historical-safe Order Net Cash Flow calculation
   const calcOrderAmount = (order) => {
     const status = order.delivery_status;
     const items = allOrderItems.filter((i) => i.order_id === order.id);
+    const savedTotals = getSavedOrderTotals(order, items, dbShippingRates);
 
     if (status === "delivered") {
-      // صافي الأوردر للمتجر = إجمالي ثمن المنتجات - خصم العرض
-      // مصاريف الشحن لشركة الشحن ولا تُخصم إطلاقاً من فلوس الأوردر
-      const itemsSubtotal = items.reduce(
-        (sum, i) => sum + (Number(i.unit_price || 0) * (i.quantity || 0)),
-        0
-      );
-      const { discount: offerDiscount } = calculateQuantityDiscount(items, dbOffersConfig, productsMap);
-
-      return Math.max(0, itemsSubtotal - (offerDiscount || 0));
+      // صافي الأوردر للمتجر = إجمالي ثمن المنتجات المحفوظ - الخصم المحفوظ
+      // مصاريف الشحن لشركة الشحن ولا تُخصم من صافي المتجر
+      return savedTotals.orderNetPrice;
     }
 
     if (status === "partially_delivered") {
-      // تسليم جزئي: صافي القطع المسلمة فعلياً بعد الخصم المستحق
+      // تسليم جزئي: صافي القطع المسلمة فعلياً بالسعر التاريخي للقطعة
       const deliveredItems = items.map((i) => ({
         ...i,
         quantity: i.delivered_quantity != null ? i.delivered_quantity : i.quantity,
@@ -122,6 +137,9 @@ export default function BatchTrackingPage() {
         (sum, i) => sum + (i.quantity * Number(i.unit_price || 0)),
         0
       );
+      if (order.discount_amount != null && Number(order.discount_amount) === 0) {
+        return Math.max(0, deliveredVal);
+      }
       const { discount: deliveredDiscount } = calculateQuantityDiscount(
         deliveredItems,
         dbOffersConfig,
@@ -131,12 +149,10 @@ export default function BatchTrackingPage() {
     }
 
     if (status === "refused_and_paid") {
-      // العميل سدد الشحن للمندوب واستُرجعت البضاعة -> الصافي للمتجر = 0
       return 0;
     }
 
     if (status === "refused_refused") {
-      // رفض العميل الاستلام ورفض سداد الشحن -> يتحمل المتجر رسوم الرفض المقررة
       const fee = getRejectionFee(order.customer_address, dbShippingRates);
       return -fee;
     }
@@ -146,32 +162,60 @@ export default function BatchTrackingPage() {
 
   const getOrderFinancials = (order) => {
     const items = allOrderItems.filter((i) => i.order_id === order.id);
-    const itemsSubtotal = items.reduce(
-      (sum, i) => sum + Number(i.unit_price || 0) * (i.quantity || 0),
-      0
-    );
-    const totalPieces = items.reduce((sum, i) => sum + (i.quantity || 0), 0);
-    const { discount: offerDiscount } = calculateQuantityDiscount(items, dbOffersConfig, productsMap);
-    const orderNetPrice = Math.max(0, itemsSubtotal - (offerDiscount || 0));
-    const shippingFee = getShippingRate(order.customer_address, dbShippingRates);
-    const customerCollection = orderNetPrice + shippingFee;
-    const netAmount = calcOrderAmount(order);
+    const totals = getSavedOrderTotals(order, items, dbShippingRates);
+    const computedNet = calcOrderAmount(order);
+    const settlement = getSettlementSummary(order, totals.grandTotal);
+    // When the amount actually collected was typed in manually, it becomes the
+    // authoritative net figure for this order in the batch dashboard and print.
+    const isManualNet = settlement.hasCollected;
+    const netAmount = isManualNet ? settlement.amountCollected : computedNet;
 
     return {
-      itemsSubtotal,
-      totalPieces,
-      offerDiscount: offerDiscount || 0,
-      orderNetPrice,
-      shippingFee,
-      customerCollection,
+      itemsSubtotal: totals.itemsSubtotal,
+      totalPieces: totals.totalQuantity,
+      offerDiscount: totals.discountAmount,
+      orderNetPrice: totals.orderNetPrice,
+      shippingFee: totals.shippingCost,
+      customerCollection: totals.grandTotal,
+      computedNet,
       netAmount,
+      isManualNet,
+      settlement,
     };
   };
 
-  const displayAmount = (order) => {
-    const amount = calcOrderAmount(order);
-    if (amount === 0) return "0";
-    return `${amount.toLocaleString("en-US")}`;
+  const handleSaveAmountCollected = async (order) => {
+    const rawVal =
+      collectedDrafts[order.id] !== undefined
+        ? collectedDrafts[order.id]
+        : order.amount_collected ?? "";
+    const parsedVal =
+      rawVal === "" || rawVal === null ? null : Number(rawVal);
+
+    if (parsedVal !== null && (!Number.isFinite(parsedVal) || parsedVal < 0)) {
+      toast.error("يرجى إدخال مبلغ محصل صحيح (0 أو أكثر)");
+      return;
+    }
+
+    setSavingCollectedIds((prev) => new Set(prev).add(order.id));
+    const { success, error } = await setOrderAmountCollected(order.id, parsedVal);
+    setSavingCollectedIds((prev) => {
+      const next = new Set(prev);
+      next.delete(order.id);
+      return next;
+    });
+
+    if (success) {
+      toast.success("تم حفظ المبلغ المحصّل بنجاح");
+      queryClient.invalidateQueries(["batch_orders", batchId]);
+      queryClient.invalidateQueries(["shipment_batches_stats"]);
+      queryClient.invalidateQueries(["orders"]);
+      if (order.invoice) {
+        queryClient.invalidateQueries(["order", String(order.invoice)]);
+      }
+    } else {
+      toast.error(error || "تعذر حفظ المبلغ المحصّل");
+    }
   };
 
   // Stats calculation
@@ -182,7 +226,7 @@ export default function BatchTrackingPage() {
     let totalAmount = 0;
 
     batchOrders.forEach((o) => {
-      totalAmount += calcOrderAmount(o);
+      totalAmount += getOrderFinancials(o).netAmount;
 
       const items = allOrderItems.filter((i) => i.order_id === o.id);
       items.forEach((i) => {
@@ -224,9 +268,6 @@ export default function BatchTrackingPage() {
     let updateError = null;
     const simpleStatuses = ["refused", "refused_and_paid", "refused_refused", "recycled"];
 
-    // Preserve the authentic customer total_price before RPC is called
-    const originalTotalPrice = order.total_price;
-
     if (simpleStatuses.includes(newStatus)) {
       const { error } = await supabase
         .from("orders")
@@ -250,16 +291,6 @@ export default function BatchTrackingPage() {
         p_delivery_status: newStatus,
       });
       updateError = error;
-
-      // CRITICAL FIX: The RPC 'update_order_delivery_with_items' overwrites orders.total_price
-      // with SUM(delivered_qty * unit_price), which erases promotional discounts and resets returned orders to 0.
-      // Restore the authentic total_price so it is never overwritten or corrupted.
-      if (!error && originalTotalPrice != null && Number(originalTotalPrice) > 0) {
-        await supabase
-          .from("orders")
-          .update({ total_price: originalTotalPrice })
-          .eq("id", order.id);
-      }
     }
 
     setUpdatingOrders((prev) => {
@@ -404,22 +435,30 @@ export default function BatchTrackingPage() {
           <Table>
             <TableHeader className="bg-muted/50">
               <TableRow>
-                <TableHead className="w-28 font-bold">{t("shipping.columns.barcode") || "الفاتورة"}</TableHead>
+                <TableHead className="w-24 font-bold">{t("shipping.columns.barcode") || "الفاتورة"}</TableHead>
                 <TableHead className="font-bold">{t("shipping.columns.customer") || "العميل"}</TableHead>
-                <TableHead className="w-56 font-bold">{t("shipping.columns.address") || "العنوان والتكلفة"}</TableHead>
-                <TableHead className="w-28 font-bold text-center">سعر الأوردر</TableHead>
-                <TableHead className="w-32 font-bold text-center">تحصيل العميل</TableHead>
-                <TableHead className="w-32 font-bold text-center">المبلغ الصافي</TableHead>
-                <TableHead className="w-48 text-center font-bold">{t("shipping.columns.delivery_status") || "حالة التسليم"}</TableHead>
+                <TableHead className="w-56 font-bold">{t("shipping.columns.address") || "العنوان والملاحظات"}</TableHead>
+                <TableHead className="w-24 font-bold text-center">سعر الأوردر</TableHead>
+                <TableHead className="w-28 font-bold text-center">تحصيل العميل</TableHead>
+                <TableHead className="w-44 font-bold text-center">المبلغ المحصّل / الفرق</TableHead>
+                <TableHead className="w-28 font-bold text-center">المبلغ الصافي</TableHead>
+                <TableHead className="w-44 text-center font-bold">{t("shipping.columns.delivery_status") || "حالة التسليم"}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {batchOrders.length === 0 ? (
-                <TableRow><TableCell colSpan={7} className="h-32 text-center text-muted-foreground">لا توجد طلبات في هذا الكشف</TableCell></TableRow>
+                <TableRow><TableCell colSpan={8} className="h-32 text-center text-muted-foreground">لا توجد طلبات في هذا الكشف</TableCell></TableRow>
               ) : (
                 batchOrders.map((order) => {
                   const fin = getOrderFinancials(order);
                   const isUpdating = updatingOrders.has(order.id);
+                  const isSavingCollected = savingCollectedIds.has(order.id);
+                  const draftCollected =
+                    collectedDrafts[order.id] !== undefined
+                      ? collectedDrafts[order.id]
+                      : order.amount_collected != null
+                      ? String(order.amount_collected)
+                      : "";
 
                   return (
                     <TableRow key={order.id} className="group">
@@ -432,12 +471,20 @@ export default function BatchTrackingPage() {
                         <p className="text-muted-foreground text-xs font-mono" dir="ltr">{order.customer_phone}</p>
                       </TableCell>
                       <TableCell>
-                        <p className="text-sm line-clamp-2 max-w-[200px]">
+                        <p className="text-sm line-clamp-2 max-w-[210px]">
                           <MapPin className="w-3 h-3 inline-block -mt-1 text-muted-foreground"/> {order.customer_address}
                         </p>
                         <p className="text-xs text-muted-foreground mt-0.5 font-semibold font-mono">
-                          شحن: {fin.shippingFee}
+                          شحن: {fin.shippingFee != null ? fin.shippingFee : "مشمول"}
                         </p>
+                        {order.courier_note && (
+                          <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 mt-1 flex items-center gap-1 max-w-[210px]">
+                            <FileText className="w-3 h-3 shrink-0" />
+                            <span className="truncate" title={order.courier_note}>
+                              {order.courier_note}
+                            </span>
+                          </p>
+                        )}
                       </TableCell>
                       <TableCell className="text-center font-mono font-bold">
                         {fin.orderNetPrice.toLocaleString("en-US")}
@@ -445,12 +492,96 @@ export default function BatchTrackingPage() {
                       <TableCell className="text-center font-mono font-bold text-primary">
                         {fin.customerCollection.toLocaleString("en-US")}
                         <p className="text-[10px] text-muted-foreground font-normal">
-                          (شحن: {fin.shippingFee})
+                          (شحن: {fin.shippingFee != null ? fin.shippingFee : "مشمول"})
                         </p>
+                      </TableCell>
+                      <TableCell className="text-center p-2">
+                        {canEditSettlement ? (
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-center gap-1">
+                              <Input
+                                type="number"
+                                min="0"
+                                step="1"
+                                dir="ltr"
+                                placeholder="لم يسجل"
+                                value={draftCollected}
+                                onChange={(e) =>
+                                  setCollectedDrafts((prev) => ({
+                                    ...prev,
+                                    [order.id]: e.target.value,
+                                  }))
+                                }
+                                className="h-7 w-24 text-xs font-mono text-center px-1.5"
+                              />
+                              <Button
+                                size="icon"
+                                variant="outline"
+                                className="h-7 w-7 shrink-0"
+                                disabled={isSavingCollected}
+                                onClick={() => handleSaveAmountCollected(order)}
+                                title="حفظ المبلغ المحصّل"
+                              >
+                                {isSavingCollected ? (
+                                  <Spinner className="w-3 h-3" />
+                                ) : (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                )}
+                              </Button>
+                            </div>
+                            {fin.settlement.hasCollected && (
+                              <div
+                                className={`text-[11px] font-mono font-bold ${
+                                  fin.settlement.difference === 0
+                                    ? "text-emerald-600"
+                                    : fin.settlement.difference > 0
+                                    ? "text-blue-600"
+                                    : "text-rose-600"
+                                }`}
+                                dir="ltr"
+                              >
+                                الفرق:{" "}
+                                {fin.settlement.difference > 0
+                                  ? `+${fin.settlement.difference.toLocaleString("en-US")}`
+                                  : fin.settlement.difference.toLocaleString("en-US")}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="font-mono text-xs">
+                            {fin.settlement.hasCollected ? (
+                              <>
+                                <div className="font-bold">
+                                  {fin.settlement.amountCollected.toLocaleString("en-US")}
+                                </div>
+                                <div
+                                  className={`text-[10px] ${
+                                    fin.settlement.difference === 0
+                                      ? "text-emerald-600"
+                                      : fin.settlement.difference > 0
+                                      ? "text-blue-600"
+                                      : "text-rose-600"
+                                  }`}
+                                  dir="ltr"
+                                >
+                                  ({fin.settlement.difference > 0 ? "+" : ""}
+                                  {fin.settlement.difference.toLocaleString("en-US")})
+                                </div>
+                              </>
+                            ) : (
+                              <span className="text-muted-foreground">—</span>
+                            )}
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell className={`text-center font-black whitespace-nowrap font-mono ${fin.netAmount < 0 ? "text-rose-600" : fin.netAmount > 0 ? "text-emerald-700" : "text-muted-foreground"}`}>
                         <div className="text-base font-bold">{fin.netAmount.toLocaleString("en-US")}</div>
-                        {order.delivery_status === "delivered" && (
+                        {fin.isManualNet && (
+                          <p className="text-[10px] font-normal text-indigo-600 font-sans mt-0.5">
+                            مُدخل يدوياً
+                          </p>
+                        )}
+                        {!fin.isManualNet && order.delivery_status === "delivered" && (
                           <p className="text-[10px] font-normal text-emerald-600 font-sans mt-0.5">
                             صافي الأوردر
                           </p>
@@ -579,7 +710,7 @@ export default function BatchTrackingPage() {
               <tr className="bg-gray-100">
                 <th className="border border-black p-2 w-10">رقم</th>
                 <th className="border border-black p-2 w-44">العميل / الهاتف</th>
-                <th className="border border-black p-2">العنوان</th>
+                <th className="border border-black p-2">العنوان / ملاحظة المندوب</th>
                 <th className="border border-black p-2 w-56">الأصناف</th>
                 <th className="border border-black p-2 w-24">سعر الأوردر</th>
                 <th className="border border-black p-2 w-16">الشحن</th>
@@ -601,11 +732,20 @@ export default function BatchTrackingPage() {
                       <div className="font-bold">{order.customer_name}</div>
                       <div dir="ltr" className="text-right font-mono">{order.customer_phone}</div>
                     </td>
-                    <td className="border border-black p-2 text-xs">{order.customer_address}</td>
+                    <td className="border border-black p-2 text-xs">
+                      <div>{order.customer_address}</div>
+                      {order.courier_note && (
+                        <div className="mt-1 font-bold text-black border-t border-dashed border-gray-400 pt-1">
+                          ملاحظة المندوب: {order.courier_note}
+                        </div>
+                      )}
+                    </td>
                     <td className="border border-black p-2 text-xs leading-relaxed">
                       <ul className="list-disc list-inside">
                         {items.map((item, i) => (
-                          <li key={i}>{item.name} ({item.size}) &times; {item.quantity}</li>
+                          <li key={i}>
+                            {item.name} ({item.color || "-"} / {item.size || "-"}) &times; {item.quantity}
+                          </li>
                         ))}
                       </ul>
                     </td>
@@ -613,7 +753,7 @@ export default function BatchTrackingPage() {
                       {fin.orderNetPrice.toLocaleString("en-US")}
                     </td>
                     <td className="border border-black p-2 text-center font-mono text-xs">
-                      {fin.shippingFee.toLocaleString("en-US")}
+                      {fin.shippingFee != null ? fin.shippingFee.toLocaleString("en-US") : "مشمول"}
                     </td>
                     <td className="border border-black p-2 font-black text-center font-mono bg-gray-50">
                       {fin.customerCollection.toLocaleString("en-US")}

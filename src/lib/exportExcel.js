@@ -79,7 +79,11 @@ export function exportOrdersToExcel(orders, profiles, allOrderItems, batches) {
          orderPriceNum, // Numeric value
          order.batch_id ? getBatchName(order.batch_id) : "—",
          statusMap[order.delivery_status || order.status] || order.status || "—",
-         order.invoice ? `Invoice: ${order.invoice}` : "—"
+         order.courier_note
+           ? `${order.courier_note} (${order.invoice ? `#${order.invoice}` : ""})`
+           : order.invoice
+           ? `Invoice: ${order.invoice}`
+           : "—"
        ].reverse();
        excelRows.push(rowData);
     } else {
@@ -108,7 +112,11 @@ export function exportOrdersToExcel(orders, profiles, allOrderItems, batches) {
            idx === 0 ? orderPriceNum : "", // Numeric value on first row
            order.batch_id ? getBatchName(order.batch_id) : "—",
            statusMap[order.delivery_status || order.status] || order.status || "—",
-           order.invoice ? `Invoice: ${order.invoice}` : "—"
+           order.courier_note
+             ? `${order.courier_note} (${order.invoice ? `#${order.invoice}` : ""})`
+             : order.invoice
+             ? `Invoice: ${order.invoice}`
+             : "—"
          ].reverse();
          excelRows.push(rowData);
        });
@@ -248,7 +256,11 @@ export function exportBatchToExcel(batch, orders, allOrderItems) {
          orderPriceNum, // Numeric cell
          getBatchName(),
          deliveryStatusTranslate[order.delivery_status || 'pending'] || "—",
-         order.invoice ? `Invoice: ${order.invoice}` : "—"
+         order.courier_note
+           ? `${order.courier_note} (${order.invoice ? `#${order.invoice}` : ""})`
+           : order.invoice
+           ? `Invoice: ${order.invoice}`
+           : "—"
        ].reverse();
        excelRows.push(rowData);
     } else {
@@ -277,7 +289,11 @@ export function exportBatchToExcel(batch, orders, allOrderItems) {
            idx === 0 ? orderPriceNum : "", // Numeric cell
            getBatchName(),
            deliveryStatusTranslate[order.delivery_status || 'pending'] || "—",
-           order.invoice ? `Invoice: ${order.invoice}` : "—"
+           order.courier_note
+             ? `${order.courier_note} (${order.invoice ? `#${order.invoice}` : ""})`
+             : order.invoice
+             ? `Invoice: ${order.invoice}`
+             : "—"
          ].reverse();
          excelRows.push(rowData);
        });

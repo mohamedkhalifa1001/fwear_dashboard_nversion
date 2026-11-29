@@ -1,4 +1,6 @@
 import React from "react";
+import { useShippingRates } from "@/hooks/useShippingRatesQuery";
+import { getSavedOrderTotals } from "@/lib/orderTotals";
 
 const formatNumeric = (val) =>
   val != null ? Number(val).toLocaleString("en-US") : "0";
@@ -7,15 +9,13 @@ const formatNumeric = (val) =>
 export const StickerPrint = React.forwardRef(({ order, orderItems }, ref) => {
   if (!order || !orderItems) return null;
 
-  const totalQuantity = orderItems.reduce(
-    (acc, item) => acc + (item.quantity || 0),
-    0
-  );
+  const { data: dbShippingRates = [] } = useShippingRates();
+  const totals = getSavedOrderTotals(order, orderItems, dbShippingRates);
 
   return (
     <div
       ref={ref}
-      className="hidden print:block bg-white text-black print:text-xs font-sans w-[80mm] max-w-[80mm] p-2 mx-auto"
+      className="hidden print:block bg-white text-black print:text-xs font-sans w-[80mm] max-w-[80mm] p-2 mx-auto box-border"
       dir="rtl"
     >
       {/* Brand Header */}
@@ -30,10 +30,10 @@ export const StickerPrint = React.forwardRef(({ order, orderItems }, ref) => {
       </div>
 
       {/* Basic Customer Info */}
-      <div className="mb-3">
+      <div className="mb-2">
         <div className="flex justify-between font-bold mb-1 pb-1 border-b border-gray-300">
           <span>بيانات المستلم:</span>
-          <span>عناصر ({totalQuantity})</span>
+          <span>عناصر ({totals.totalQuantity})</span>
         </div>
         <p className="mb-1 text-base font-bold truncate">
           {order.customer_name || "غير محدد"}
@@ -47,6 +47,11 @@ export const StickerPrint = React.forwardRef(({ order, orderItems }, ref) => {
         <p className="text-xs leading-relaxed max-w-full break-words">
           {order.customer_address || "غير محدد"}
         </p>
+        {order.courier_note && (
+          <div className="mt-1.5 border border-black bg-gray-100 px-1.5 py-1 text-[10px] font-bold">
+            ملاحظة المندوب: {order.courier_note}
+          </div>
+        )}
       </div>
 
       {/* Items Compact List */}
@@ -70,7 +75,7 @@ export const StickerPrint = React.forwardRef(({ order, orderItems }, ref) => {
       <div className="border-t-2 border-black pt-2 mt-2 text-center text-lg font-black bg-black text-white px-2 py-1 rounded-sm flex justify-between items-center">
         <span>مطلوب التحصيل:</span>
         <span dir="ltr" className="font-mono">
-          {formatNumeric(order.total_price)}
+          {formatNumeric(totals.grandTotal)}
         </span>
       </div>
     </div>
