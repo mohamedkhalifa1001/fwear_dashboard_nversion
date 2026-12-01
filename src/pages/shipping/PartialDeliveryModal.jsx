@@ -70,9 +70,11 @@ export function PartialDeliveryModal({ isOpen, onClose, order, orderItems }) {
         t("shipping.status_update_success") ||
           "تم تسجيل التسليم الجزئي وإرجاع المتبقي للمخزون"
       );
-      queryClient.invalidateQueries(["batch_orders"]);
-      queryClient.invalidateQueries(["orders"]);
-      queryClient.invalidateQueries(["products"]);
+      queryClient.invalidateQueries({ queryKey: ["batch_orders"] });
+      queryClient.invalidateQueries({ queryKey: ["shipment_batches_stats"] });
+      queryClient.invalidateQueries({ queryKey: ["orders"] });
+      queryClient.invalidateQueries({ queryKey: ["orderItems"] });
+      queryClient.invalidateQueries({ queryKey: ["products"] });
       onClose();
     }
     setIsSubmitting(false);
@@ -93,7 +95,11 @@ export function PartialDeliveryModal({ isOpen, onClose, order, orderItems }) {
             سيتم إعادتها للمخزون تلقائياً مع الحفاظ على السعر الأصلي للطلب.
           </p>
           <div className="space-y-3 max-h-[400px] overflow-y-auto pr-2">
-            {orderItems?.map((item) => (
+            {(!orderItems || orderItems.length === 0) ? (
+              <div className="p-6 text-center text-sm text-muted-foreground border rounded-md bg-muted/10">
+                لا توجد أصناف مسجلة لهذا الطلب
+              </div>
+            ) : orderItems.map((item) => (
               <div
                 key={item.id}
                 className="flex items-center justify-between p-3 border rounded-md bg-muted/20"

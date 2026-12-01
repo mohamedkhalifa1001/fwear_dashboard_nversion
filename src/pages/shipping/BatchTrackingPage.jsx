@@ -2,14 +2,12 @@ import React, { useMemo, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useBatches, useBatchOrders, usePreparingOrders } from "@/hooks/useBatchesQuery";
-import { useOrdersItems } from "@/hooks/useOrdersQuery";
 import { useShippingRates } from "@/hooks/useShippingRatesQuery";
 import { useOffers } from "@/hooks/useOffersQuery";
 import { useProducts } from "@/hooks/useProductsQuery";
 import { useAuth } from "@/hooks/useAuth";
 import { calculateQuantityDiscount } from "@/lib/offers";
-import { getRejectionFee } from "@/lib/shippingRates";
-import { getSavedOrderTotals, getSettlementSummary } from "@/lib/orderTotals";
+import { getSavedOrderTotals, getSettlementSummary, computeBatchOrderNet } from "@/lib/orderTotals";
 import { setOrderAmountCollected } from "@/pages/orders/ordersActions";
 import { supabase } from "@/lib/supabase";
 import { useQueryClient } from "@tanstack/react-query";
@@ -92,9 +90,16 @@ export default function BatchTrackingPage() {
 
   const { data: batches = [] } = useBatches();
   const { data: batchOrders = [], isLoading } = useBatchOrders(batchId);
-  const { data: allOrderItems = [] } = useOrdersItems();
   const { data: dbShippingRates = [] } = useShippingRates();
   const { data: dbOffersConfig } = useOffers();
+
+  const batchOrderItems = useMemo(
+    () => batchOrders.flatMap((o) => (Array.isArray(o.order_items) ? o.order_items : [])),
+    [batchOrders]
+  );
+
+  const getItemsForOrder = (order) =>
+    Array.isArray(order?.order_items) ? order.order_items : [];
 
   const [partialModalOpen, setPartialModalOpen] = useState(false);
   const [addOrdersModalOpen, setAddOrdersModalOpen] = useState(false);
@@ -115,60 +120,19 @@ export default function BatchTrackingPage() {
     return map;
   }, [products]);
 
-  // Historical-safe Order Net Cash Flow calculation
-  const calcOrderAmount = (order) => {
-    const status = order.delivery_status;
-    const items = allOrderItems.filter((i) => i.order_id === order.id);
-    const savedTotals = getSavedOrderTotals(order, items, dbShippingRates);
-
-    if (status === "delivered") {
-      // صافي الأوردر للمتجر = إجمالي ثمن المنتجات المحفوظ - الخصم المحفوظ
-      // مصاريف الشحن لشركة الشحن ولا تُخصم من صافي المتجر
-      return savedTotals.orderNetPrice;
-    }
-
-    if (status === "partially_delivered") {
-      // تسليم جزئي: صافي القطع المسلمة فعلياً بالسعر التاريخي للقطعة
-      const deliveredItems = items.map((i) => ({
-        ...i,
-        quantity: i.delivered_quantity != null ? i.delivered_quantity : i.quantity,
-      }));
-      const deliveredVal = deliveredItems.reduce(
-        (sum, i) => sum + (i.quantity * Number(i.unit_price || 0)),
-        0
-      );
-      if (order.discount_amount != null && Number(order.discount_amount) === 0) {
-        return Math.max(0, deliveredVal);
-      }
-      const { discount: deliveredDiscount } = calculateQuantityDiscount(
-        deliveredItems,
-        dbOffersConfig,
-        productsMap
-      );
-      return Math.max(0, deliveredVal - (deliveredDiscount || 0));
-    }
-
-    if (status === "refused_and_paid") {
-      return 0;
-    }
-
-    if (status === "refused_refused") {
-      const fee = getRejectionFee(order.customer_address, dbShippingRates);
-      return -fee;
-    }
-
-    return 0;
-  };
-
   const getOrderFinancials = (order) => {
-    const items = allOrderItems.filter((i) => i.order_id === order.id);
+    const items = getItemsForOrder(order);
     const totals = getSavedOrderTotals(order, items, dbShippingRates);
-    const computedNet = calcOrderAmount(order);
     const settlement = getSettlementSummary(order, totals.grandTotal);
-    // When the amount actually collected was typed in manually, it becomes the
-    // authoritative net figure for this order in the batch dashboard and print.
     const isManualNet = settlement.hasCollected;
-    const netAmount = isManualNet ? settlement.amountCollected : computedNet;
+    const netAmount = computeBatchOrderNet(
+      order,
+      items,
+      dbShippingRates,
+      dbOffersConfig,
+      productsMap,
+      calculateQuantityDiscount
+    );
 
     return {
       itemsSubtotal: totals.itemsSubtotal,
@@ -177,7 +141,6 @@ export default function BatchTrackingPage() {
       orderNetPrice: totals.orderNetPrice,
       shippingFee: totals.shippingCost,
       customerCollection: totals.grandTotal,
-      computedNet,
       netAmount,
       isManualNet,
       settlement,
@@ -207,11 +170,11 @@ export default function BatchTrackingPage() {
 
     if (success) {
       toast.success("تم حفظ المبلغ المحصّل بنجاح");
-      queryClient.invalidateQueries(["batch_orders", batchId]);
-      queryClient.invalidateQueries(["shipment_batches_stats"]);
-      queryClient.invalidateQueries(["orders"]);
+      queryClient.invalidateQueries({ queryKey: ["batch_orders", batchId] });
+      queryClient.invalidateQueries({ queryKey: ["shipment_batches_stats"] });
+      queryClient.invalidateQueries({ queryKey: ["orders"] });
       if (order.invoice) {
-        queryClient.invalidateQueries(["order", String(order.invoice)]);
+        queryClient.invalidateQueries({ queryKey: ["orders", "detail", String(order.invoice)] });
       }
     } else {
       toast.error(error || "تعذر حفظ المبلغ المحصّل");
@@ -228,11 +191,11 @@ export default function BatchTrackingPage() {
     batchOrders.forEach((o) => {
       totalAmount += getOrderFinancials(o).netAmount;
 
-      const items = allOrderItems.filter((i) => i.order_id === o.id);
+      const items = getItemsForOrder(o);
       items.forEach((i) => {
-        totalItems += i.quantity || 0;
-        deliveredItems += i.delivered_quantity || 0;
-        failedItems += i.returned_quantity || 0;
+        totalItems += Number(i.quantity) || 0;
+        deliveredItems += Number(i.delivered_quantity) || 0;
+        failedItems += Number(i.returned_quantity) || 0;
       });
     });
 
@@ -245,7 +208,7 @@ export default function BatchTrackingPage() {
       rate,
       totalAmount,
     };
-  }, [batchOrders, allOrderItems, dbShippingRates, dbOffersConfig]);
+  }, [batchOrders, dbShippingRates, dbOffersConfig, productsMap]);
 
   const handleStatusChange = async (order, newStatus) => {
     if (newStatus === "partially_delivered") {
@@ -303,9 +266,11 @@ export default function BatchTrackingPage() {
       toast.error(t("shipping.status_update_error") || "حدث خطأ أثناء التحديث: " + updateError.message);
     } else {
       toast.success(t("shipping.status_update_success") || "تم تحديث الحالة");
-      queryClient.invalidateQueries(["batch_orders", batchId]);
-      queryClient.invalidateQueries(["orders"]);
-      queryClient.invalidateQueries(["products"]);
+      queryClient.invalidateQueries({ queryKey: ["batch_orders", batchId] });
+      queryClient.invalidateQueries({ queryKey: ["shipment_batches_stats"] });
+      queryClient.invalidateQueries({ queryKey: ["orders"] });
+      queryClient.invalidateQueries({ queryKey: ["orderItems"] });
+      queryClient.invalidateQueries({ queryKey: ["products"] });
     }
   };
 
@@ -321,7 +286,7 @@ export default function BatchTrackingPage() {
 
   const handleExportBatchToExcel = async () => {
     const { exportBatchToExcel } = await import("@/lib/exportExcel");
-    exportBatchToExcel(currentBatch, batchOrders, allOrderItems);
+    exportBatchToExcel(currentBatch, batchOrders, batchOrderItems);
     toast.success("تم التصدير بنجاح");
   };
 
@@ -340,8 +305,10 @@ export default function BatchTrackingPage() {
       toast.success("تمت إضافة الطلبات للكشف بنجاح");
       setAddOrdersModalOpen(false);
       setSelectedToAdd(new Set());
-      queryClient.invalidateQueries(["batch_orders", batchId]);
-      queryClient.invalidateQueries(["orders"]);
+      queryClient.invalidateQueries({ queryKey: ["batch_orders", batchId] });
+      queryClient.invalidateQueries({ queryKey: ["shipment_batches_stats"] });
+      queryClient.invalidateQueries({ queryKey: ["preparing_orders"] });
+      queryClient.invalidateQueries({ queryKey: ["orders"] });
     }
     setIsSubmitting(false);
   };
@@ -640,7 +607,7 @@ export default function BatchTrackingPage() {
         isOpen={partialModalOpen}
         onClose={() => setPartialModalOpen(false)}
         order={selectedOrderForPartial}
-        orderItems={allOrderItems.filter((i) => i.order_id === selectedOrderForPartial?.id)}
+        orderItems={getItemsForOrder(selectedOrderForPartial)}
       />
 
       {/* Add Orders Modal */}
@@ -723,7 +690,7 @@ export default function BatchTrackingPage() {
             <tbody>
               {batchOrders.map((order, idx) => {
                 const fin = getOrderFinancials(order);
-                const items = allOrderItems.filter((i) => i.order_id === order.id);
+                const items = getItemsForOrder(order);
 
                 return (
                   <tr key={order.id} className="break-inside-avoid">

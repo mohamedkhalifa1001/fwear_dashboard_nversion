@@ -1,4 +1,4 @@
-import { SHIPPING_RATES, getShippingRate } from "./shippingRates.js";
+import { SHIPPING_RATES, getShippingRate, getRejectionFee } from "./shippingRates.js";
 
 /**
  * Parses a saved customer_address string into { street, selectedGovernorate, customGovernorate, selectedCity, customCity }
@@ -291,4 +291,66 @@ export function getSettlementSummary(order, expectedTotal) {
     difference,
     status,
   };
+}
+
+/**
+ * Single source of truth for a single order's net financial contribution inside
+ * a shipping batch — shared between BatchTrackingPage and ShippingBatchesPage.
+ */
+export function computeBatchOrderNet(
+  order,
+  orderItems = [],
+  dbShippingRates = null,
+  dbOffersConfig = null,
+  productsMap = null,
+  calcDiscountFn = null
+) {
+  if (!order) return 0;
+
+  // If admin/manager manually entered amount_collected, that value is authoritative
+  if (
+    order.amount_collected !== null &&
+    order.amount_collected !== undefined &&
+    order.amount_collected !== ""
+  ) {
+    return Number(order.amount_collected) || 0;
+  }
+
+  const status = order.delivery_status;
+  const items = Array.isArray(orderItems) ? orderItems : [];
+  const savedTotals = getSavedOrderTotals(order, items, dbShippingRates);
+
+  if (status === "delivered") {
+    return savedTotals.orderNetPrice;
+  }
+
+  if (status === "partially_delivered") {
+    const deliveredItems = items.map((i) => ({
+      ...i,
+      quantity: i.delivered_quantity != null ? i.delivered_quantity : i.quantity,
+    }));
+    const deliveredVal = deliveredItems.reduce(
+      (sum, i) => sum + (Number(i.quantity) || 0) * Number(i.unit_price || 0),
+      0
+    );
+    if (order.discount_amount != null && Number(order.discount_amount) === 0) {
+      return Math.max(0, deliveredVal);
+    }
+    const deliveredDiscount =
+      typeof calcDiscountFn === "function"
+        ? calcDiscountFn(deliveredItems, dbOffersConfig, productsMap)?.discount || 0
+        : 0;
+    return Math.max(0, deliveredVal - deliveredDiscount);
+  }
+
+  if (status === "refused_and_paid") {
+    return 0;
+  }
+
+  if (status === "refused_refused") {
+    const fee = getRejectionFee(order.customer_address, dbShippingRates);
+    return -fee;
+  }
+
+  return 0;
 }

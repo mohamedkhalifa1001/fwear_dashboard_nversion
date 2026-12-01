@@ -1,8 +1,13 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "@/hooks/useAuth";
 import { useBatches, useBatchesStats, usePreparingOrders } from "@/hooks/useBatchesQuery";
+import { useShippingRates } from "@/hooks/useShippingRatesQuery";
+import { useOffers } from "@/hooks/useOffersQuery";
+import { useProducts } from "@/hooks/useProductsQuery";
+import { calculateQuantityDiscount } from "@/lib/offers";
+import { computeBatchOrderNet } from "@/lib/orderTotals";
 import { supabase } from "@/lib/supabase";
 import { useQueryClient } from "@tanstack/react-query";
 
@@ -68,6 +73,37 @@ export default function ShippingBatchesPage() {
   const { data: batches = [], isLoading: isLoadingBatches } = useBatches();
   const { data: batchesStats = [] } = useBatchesStats();
   const { data: preparingOrders = [], isLoading: isLoadingPreparing } = usePreparingOrders();
+  const { data: dbShippingRates = [] } = useShippingRates();
+  const { data: dbOffersConfig } = useOffers();
+  const { data: products = [] } = useProducts();
+
+  const productsMap = useMemo(() => {
+    const map = new Map();
+    products.forEach((p) => map.set(p.id, p));
+    return map;
+  }, [products]);
+
+  const batchTotalsById = useMemo(() => {
+    const map = new Map();
+    batchesStats.forEach((stat) => {
+      const totalAmount = (stat.orders || []).reduce((sum, order) => {
+        const items = Array.isArray(order.order_items) ? order.order_items : [];
+        return (
+          sum +
+          computeBatchOrderNet(
+            order,
+            items,
+            dbShippingRates,
+            dbOffersConfig,
+            productsMap,
+            calculateQuantityDiscount
+          )
+        );
+      }, 0);
+      map.set(stat.batch_id, { ...stat, total_amount: totalAmount });
+    });
+    return map;
+  }, [batchesStats, dbShippingRates, dbOffersConfig, productsMap]);
 
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -164,10 +200,10 @@ export default function ShippingBatchesPage() {
       setCompany("");
       setDate("");
       setSelectedOrders(new Set());
-      queryClient.invalidateQueries(["shipment_batches"]);
-      queryClient.invalidateQueries(["shipment_batches_stats"]);
-      queryClient.invalidateQueries(["preparing_orders"]);
-      queryClient.invalidateQueries(["orders"]);
+      queryClient.invalidateQueries({ queryKey: ["shipment_batches"] });
+      queryClient.invalidateQueries({ queryKey: ["shipment_batches_stats"] });
+      queryClient.invalidateQueries({ queryKey: ["preparing_orders"] });
+      queryClient.invalidateQueries({ queryKey: ["orders"] });
     }
     setIsSubmitting(false);
   };
@@ -186,10 +222,10 @@ export default function ShippingBatchesPage() {
         toast.error("حدث خطأ أثناء حذف الكشف: " + error.message);
       } else {
         toast.success("تم حذف الكشف بنجاح");
-        queryClient.invalidateQueries(["shipment_batches"]);
-        queryClient.invalidateQueries(["shipment_batches_stats"]);
-        queryClient.invalidateQueries(["preparing_orders"]);
-        queryClient.invalidateQueries(["orders"]);
+        queryClient.invalidateQueries({ queryKey: ["shipment_batches"] });
+        queryClient.invalidateQueries({ queryKey: ["shipment_batches_stats"] });
+        queryClient.invalidateQueries({ queryKey: ["preparing_orders"] });
+        queryClient.invalidateQueries({ queryKey: ["orders"] });
       }
     } catch (err) {
       toast.error("حدث خطأ غير متوقع");
@@ -369,7 +405,7 @@ export default function ShippingBatchesPage() {
                <TableRow><TableCell colSpan={5} className="h-32 text-center text-muted-foreground">{t("shipping.no_batches")}</TableCell></TableRow>
             ) : (
               batches.map(batch => {
-                const stat = batchesStats.find(s => s.batch_id === batch.id) || { total_orders: 0, total_items: 0, delivered_items: 0, returned_items: 0, total_amount: 0 };
+                const stat = batchTotalsById.get(batch.id) || { total_orders: 0, total_items: 0, delivered_items: 0, returned_items: 0, total_amount: 0 };
                 return (
                   <TableRow key={batch.id}>
                     <TableCell className="font-medium">
